@@ -16,6 +16,8 @@
 // for...of and continue are fine in a userscript (no transpiling, so airbnb's regenerator-runtime concern doesn't apply)
 /* eslint no-restricted-syntax: ["error", "ForInStatement", "LabeledStatement", "WithStatement"] */
 /* eslint-disable no-continue */
+// SDK calls are async; the edits of a reverse have to run one after another
+/* eslint-disable no-await-in-loop */
 
 (function main() {
   "use strict";
@@ -124,7 +126,7 @@
   // ---------------------------------------------------------------------------
   // connectEndToEnd
   // ---------------------------------------------------------------------------
-  function connectEndToEnd(segIdA, segIdB, sdk, createDefaultTurns = true) {
+  async function connectEndToEnd(segIdA, segIdB, sdk, createDefaultTurns = true) {
     const ConnectSegment = getActionClass("ConnectSegment");
     const DisconnectSegment = getActionClass("DisconnectSegment");
     if (!ConnectSegment || !DisconnectSegment) {
@@ -160,7 +162,7 @@
       am.add(new ConnectSegment(bNode, segA, { createDefaultTurns }));
     };
 
-    if (sdk && sdk.Editing && sdk.Editing.doActions) sdk.Editing.doActions(run, "Connect segments end-to-end");
+    if (sdk && sdk.Editing && sdk.Editing.doActions) await sdk.Editing.doActions(run, "Connect segments end-to-end");
     else run();
 
     // ConnectSegment reports success even when WME skips it (e.g. read-only node)
@@ -217,8 +219,9 @@
   const NEIGHBOR_PERMISSIONS = ["EDIT_CONNECTIONS"];
 
   // Returns why the segment can't be fully edited (e.g. locked higher), or null if it can
-  function getEditBlocker(segmentId, permissions, sdk) {
-    if (permissions.every(permission => sdk.DataModel.Segments.hasPermissions({ segmentId, permission }))) return null;
+  async function getEditBlocker(segmentId, permissions, sdk) {
+    const allowed = await Promise.all(permissions.map(permission => sdk.DataModel.Segments.hasPermissions({ segmentId, permission })));
+    if (allowed.every(Boolean)) return null;
     const lockRank = W.model.segments.getObjectById(segmentId)?.getAttribute("lockRank");
     const rank = getUserRank();
     if (lockRank != null && lockRank > rank) return `is locked at level ${lockRank + 1} (your level: ${rank + 1})`;
@@ -252,14 +255,21 @@
     return hasRankPermission("allowEditingTurnGuidanceRank", getSegmentCountryId(seg));
   }
 
+  // All turns from and to the segment
+  async function getSegmentTurns(segmentId, sdk) {
+    const { Turns } = sdk.DataModel;
+    const [from, to] = await Promise.all([Turns.getTurnsFromSegment({ segmentId }), Turns.getTurnsToSegment({ segmentId })]);
+    return [...from, ...to];
+  }
+
   // Returns why the segment can't be reversed, or null if it can
-  function getReverseBlocker(segmentId, sdk) {
-    const segment = sdk.DataModel.Segments.getById({ segmentId });
+  async function getReverseBlocker(segmentId, sdk) {
+    const segment = await sdk.DataModel.Segments.getById({ segmentId });
     if (!segment) return "segment not found";
-    if (sdk.DataModel.Segments.connectsToBigJunction({ segmentId })) return "segment is part of a big junction";
+    if (await sdk.DataModel.Segments.connectsToBigJunction({ segmentId })) return "segment is part of a big junction";
     // Closures take edit rights away (geometry, direction), so check them first
     if (segment.hasClosures) return "segment has active closures";
-    const editBlocker = getEditBlocker(segmentId, SEGMENT_PERMISSIONS, sdk);
+    const editBlocker = await getEditBlocker(segmentId, SEGMENT_PERMISSIONS, sdk);
     if (editBlocker) return `segment ${editBlocker}, edits could only be submitted for review`;
     for (const [end, nodeId] of [["A", segment.fromNodeId], ["B", segment.toNodeId]]) {
       if (nodeId == null) continue;
@@ -269,15 +279,15 @@
       for (const segId of node.getAttribute("segIDs") || []) if (!W.model.segments.getObjectById(segId)) return `connected segment ${segId} at ${nodeName} is not loaded`;
       for (const segId of node.getAttribute("segIDs") || []) {
         if (segId === +segmentId) continue;
-        if (sdk.DataModel.Segments.getById({ segmentId: segId })?.hasClosures) return `connected segment ${segId} at ${nodeName} has closures`;
-        const neighborBlocker = getEditBlocker(segId, NEIGHBOR_PERMISSIONS, sdk);
+        if ((await sdk.DataModel.Segments.getById({ segmentId: segId }))?.hasClosures) return `connected segment ${segId} at ${nodeName} has closures`;
+        const neighborBlocker = await getEditBlocker(segId, NEIGHBOR_PERMISSIONS, sdk);
         if (neighborBlocker) return `connected segment ${segId} at ${nodeName} ${neighborBlocker}`;
       }
       // eslint-disable-next-line no-bitwise
       if ((node.getAttribute("permissions") & NODE_EDIT_FLAGS) !== NODE_EDIT_FLAGS) return `insufficient permissions on ${nodeName} (a connected segment is not fully editable)`;
     }
     // Restoring the turns rewrites their turn guidance, which needs the rights for it
-    const turns = [...sdk.DataModel.Turns.getTurnsFromSegment({ segmentId }), ...sdk.DataModel.Turns.getTurnsToSegment({ segmentId })];
+    const turns = await getSegmentTurns(segmentId, sdk);
     const guided = turns.find(t => t.isAllowed && Object.keys(GUIDANCE_FLAGS).some(f => t[f]) && !canEditTurnGuidance(t.fromSegmentId));
     if (guided) {
       // Turns leaving A->B and entering B->A pass node B, all others node A
@@ -297,7 +307,7 @@
       console.log("[WME RS]", msg);
       WazeWrap.Alerts.warning(SCRIPT_NAME, msg);
     };
-    let blocker = getReverseBlocker(segmentId, sdk);
+    let blocker = await getReverseBlocker(segmentId, sdk);
     if (blocker) { showBlocker(blocker); return; }
 
     // House numbers are only in the data model once loaded (e.g. house number editor),
@@ -310,12 +320,12 @@
       return;
     }
     // Anything could have changed while loading
-    blocker = getReverseBlocker(segmentId, sdk);
+    blocker = await getReverseBlocker(segmentId, sdk);
     if (blocker) { showBlocker(blocker); return; }
 
     const start = am._undoStack.length;
     try {
-      reverseSegmentSteps(segmentId, sdk);
+      await reverseSegmentSteps(segmentId, sdk);
     } catch (e) {
       // Never leave a half reversed segment behind
       console.error("[WME RS] Reverse failed, undoing all changes.", e);
@@ -326,8 +336,8 @@
     groupActionsSince(start, `Reverse segment ${segmentId}`);
   }
 
-  function reverseSegmentSteps(segmentId, sdk) {
-    const segment = sdk.DataModel.Segments.getById({ segmentId });
+  async function reverseSegmentSteps(segmentId, sdk) {
+    const segment = await sdk.DataModel.Segments.getById({ segmentId });
 
     const { fwdSpeedLimit } = segment;
     const { revSpeedLimit } = segment;
@@ -373,10 +383,7 @@
         restrictions: countRestrictions(turnData),
       };
     };
-    const allTurns = [
-      ...Turns.getTurnsFromSegment({ segmentId }),
-      ...Turns.getTurnsToSegment({ segmentId }),
-    ].map(grabTurn);
+    const allTurns = (await getSegmentTurns(segmentId, sdk)).map(grabTurn);
 
     const fromTurns = allTurns.filter(t => t.fromSegmentId === segmentId);
     const sides = [
@@ -399,14 +406,14 @@
     // Clear lane counts before disconnect (only if non-zero)
     for (const side of sides) {
       if (side.laneCount === 0) continue;
-      try { Turns.setSegmentTurnsLaneCount({ segmentId, laneDirection: side.captureDir, laneCount: 0 }); } catch (e) { console.warn("[WME RS] clear lane count", side.name, e); }
+      try { await Turns.setSegmentTurnsLaneCount({ segmentId, laneDirection: side.captureDir, laneCount: 0 }); } catch (e) { console.warn("[WME RS] clear lane count", side.name, e); }
     }
 
     // Collect neighbours before disconnecting
     const neighborIds = new Set();
     for (const nodeId of [segment.fromNodeId, segment.toNodeId]) {
       if (nodeId == null) continue;
-      const node = sdk.DataModel.Nodes.getById({ nodeId });
+      const node = await sdk.DataModel.Nodes.getById({ nodeId });
       if (!node) continue;
       for (const segId of (node.connectedSegmentIds || [])) if (segId !== segmentId) neighborIds.add(segId);
     }
@@ -417,7 +424,7 @@
     const last = c.length - 1;
     c[0] = [c[0][0] + 0.0001, c[0][1]];
     c[last] = [c[last][0] + 0.0001, c[last][1]];
-    sdk.DataModel.Segments.updateSegment({ segmentId, geometry: endpointsMoved });
+    await sdk.DataModel.Segments.updateSegment({ segmentId, geometry: endpointsMoved });
 
     // Reversed geometry + swap all direction-dependent attributes
     const inverted = structuredClone(segment.geometry);
@@ -434,11 +441,11 @@
         update.fwdSpeedLimit = revSpeedLimit;
         update.revSpeedLimit = fwdSpeedLimit;
       }
-      sdk.DataModel.Segments.updateSegment(update);
+      await sdk.DataModel.Segments.updateSegment(update);
     }
 
     // Reconnect to all original neighbours (turns restored below)
-    for (const neighborId of neighborIds) connectEndToEnd(segmentId, neighborId, sdk, false);
+    for (const neighborId of neighborIds) await connectEndToEnd(segmentId, neighborId, sdk, false);
 
     // Flip hazard direction and pin it to its original position. Runs last, because
     // WME re-snaps hazards (e.g. speed cameras) while turns and lanes are restored.
@@ -458,11 +465,11 @@
 
     // Uses the SDK (same action as moving the stop point by hand): a plain UpdateObject
     // is serialized without the segment and rejected on save.
-    const restoreHouseNumbers = () => {
+    const restoreHouseNumbers = async() => {
       const failed = [];
       for (const old of houseNumbers) {
         try {
-          sdk.DataModel.HouseNumbers.moveHouseNumberFractionPoint({ houseNumberId: old.id, fractionPoint: old.fractionPoint });
+          await sdk.DataModel.HouseNumbers.moveHouseNumberFractionPoint({ houseNumberId: old.id, fractionPoint: old.fractionPoint });
         } catch (e) {
           console.warn("[WME RS] house number", old.id, e);
           failed.push(old.number);
@@ -481,21 +488,23 @@
     // switching a segment to one-way), but setting them explicitly is rejected on
     // save ("illegal turn"). Only restore turns that can be driven after reverse.
     // Unknown direction (neither A->B nor B->A) counts as drivable.
-    const isDrivable = (segId, fwd) => {
-      const s = sdk.DataModel.Segments.getById({ segmentId: segId });
+    const isDrivable = async(segId, fwd) => {
+      const s = await sdk.DataModel.Segments.getById({ segmentId: segId });
       if (!s || s.isTwoWay || (!s.isAtoB && !s.isBtoA)) return true;
       return fwd ? s.isAtoB : s.isBtoA;
     };
-    const isRestorable = old => old.isAllowed
-      && isDrivable(old.fromSegmentId, newFwd(old.fromSegmentId, old.fromSegmentFwd))
-      && isDrivable(old.toSegmentId, newFwd(old.toSegmentId, old.toSegmentFwd));
+    // Evaluated once after the reverse (the direction of the segment has changed)
+    const restorableIds = new Set();
+    for (const old of allTurns) {
+      if (old.isAllowed
+        && await isDrivable(old.fromSegmentId, newFwd(old.fromSegmentId, old.fromSegmentFwd))
+        && await isDrivable(old.toSegmentId, newFwd(old.toSegmentId, old.toSegmentFwd))) restorableIds.add(old.id);
+    }
+    const isRestorable = old => restorableIds.has(old.id);
 
     // Compare the restored turns with the snapshot and warn about anything lost
-    const verifyTurns = () => {
-      const newTurns = [
-        ...Turns.getTurnsFromSegment({ segmentId }),
-        ...Turns.getTurnsToSegment({ segmentId }),
-      ];
+    const verifyTurns = async() => {
+      const newTurns = await getSegmentTurns(segmentId, sdk);
       const lost = new Set();
       for (const old of allTurns) {
         if (!isRestorable(old)) continue;
@@ -517,7 +526,7 @@
 
     // Restore allowed turns including all turn data (guidance, restrictions, ...)
     const SetTurn = getActionClass("SetTurn");
-    if (!SetTurn) { console.warn("[WME RS] SetTurn class not cached. Manually set a turn once to seed the cache."); restoreHazards(); restoreHouseNumbers(); verifyTurns(); return; }
+    if (!SetTurn) { console.warn("[WME RS] SetTurn class not cached. Manually set a turn once to seed the cache."); restoreHazards(); await restoreHouseNumbers(); await verifyTurns(); return; }
 
     const tg = W.model.turnGraph;
     const newIdByOld = new Map();
@@ -554,7 +563,7 @@
     // Restore lane counts and lane guidance per direction
     for (const side of sides) {
       if (side.turns.length === 0) continue;
-      try { Turns.setSegmentTurnsLaneCount({ segmentId, laneDirection: side.restoreDir, laneCount: side.laneCount }); } catch (e) { console.warn("[WME RS] setSegmentTurnsLaneCount", side.name, e); }
+      try { await Turns.setSegmentTurnsLaneCount({ segmentId, laneDirection: side.restoreDir, laneCount: side.laneCount }); } catch (e) { console.warn("[WME RS] setSegmentTurnsLaneCount", side.name, e); }
 
       for (const old of side.turns) {
         if (!old.lanes || !isRestorable(old)) continue;
@@ -562,13 +571,13 @@
         if (!newTurnId) { console.warn("[WME RS] no new turn ID for", old.id); continue; }
         const laneIndexes = [];
         for (let i = old.lanes.fromLaneIndex; i <= old.lanes.toLaneIndex; i++) laneIndexes.push(i);
-        try { Turns.setTurnLaneGuidance({ turnId: newTurnId, laneIndexes }); } catch (e) { console.warn("[WME RS] setTurnLaneGuidance", newTurnId, e); }
+        try { await Turns.setTurnLaneGuidance({ turnId: newTurnId, laneIndexes }); } catch (e) { console.warn("[WME RS] setTurnLaneGuidance", newTurnId, e); }
       }
     }
 
     restoreHazards();
-    restoreHouseNumbers();
-    verifyTurns();
+    await restoreHouseNumbers();
+    await verifyTurns();
   }
 
   // ---------------------------------------------------------------------------
@@ -593,7 +602,7 @@
     return el;
   }
 
-  function injectButton() {
+  async function injectButton() {
     // Only inject when a single segment is selected and panel is present
     const panel = document.querySelector(".segment-edit-section");
     if (!panel) return;
@@ -624,33 +633,38 @@
 
     container.querySelectorAll(".wrs-info").forEach(setupInfoTooltip);
 
-    const btn = document.getElementById("wrs-btn");
-    const selected = sdk.Editing.getSelection();
+    // Local references: the panel may be replaced while the blocker is determined
+    const btn = container.querySelector("#wrs-btn");
+    btn.addEventListener("click", flipSelectedSegment);
+    const selected = await sdk.Editing.getSelection();
     if (selected && selected.ids.length === 1) {
-      const blocker = getReverseBlocker(selected.ids[0], sdk);
-      if (blocker) {
+      const blocker = await getReverseBlocker(selected.ids[0], sdk);
+      if (blocker && container.isConnected) {
         btn.setAttribute("disabled", "true");
         // Disabled buttons may not receive hover events, so the row carries the title too
         btn.title = blocker;
         btn.parentElement.title = blocker;
-        const reason = document.getElementById("wrs-reason");
+        const reason = container.querySelector("#wrs-reason");
         reason.textContent = blocker.charAt(0).toUpperCase() + blocker.slice(1);
         reason.hidden = false;
       }
     }
-
-    btn.addEventListener("click", flipSelectedSegment);
   }
 
-  function flipSelectedSegment() {
+  let flipRunning = false;
+
+  async function flipSelectedSegment() {
     if (!sdk) { console.warn("[WME RS] SDK not ready."); return; }
-    const selected = sdk.Editing.getSelection();
+    // Ignore repeated clicks / shortcut presses while a reverse is running
+    if (flipRunning) return;
+    const selected = await sdk.Editing.getSelection();
     if (!selected || selected.objectType !== "segment" || selected.ids.length !== 1) {
       WazeWrap.Alerts.info(SCRIPT_NAME, "Please select exactly one segment.");
       return;
     }
     // Shows why the segment can't be reversed, if so
-    reverseSegment(selected.ids[0], sdk);
+    flipRunning = true;
+    try { await reverseSegment(selected.ids[0], sdk); } finally { flipRunning = false; }
   }
 
   // ---------------------------------------------------------------------------
@@ -663,7 +677,7 @@
   const SHORTCUT_DESCRIPTION = "Flip A/B of the selected segment";
   const DEFAULT_SHORTCUT_KEYS = "A+82"; // Alt+R
 
-  function initShortcut() {
+  async function initShortcut() {
     const shortcut = {
       shortcutId: SHORTCUT_ID,
       description: SHORTCUT_DESCRIPTION,
@@ -671,14 +685,14 @@
       callback: flipSelectedSegment,
     };
     try {
-      if (shortcut.shortcutKeys && sdk.Shortcuts.areShortcutKeysInUse({ shortcutKeys: shortcut.shortcutKeys })) {
+      if (shortcut.shortcutKeys && await sdk.Shortcuts.areShortcutKeysInUse({ shortcutKeys: shortcut.shortcutKeys })) {
         console.warn("[WME RS] Shortcut keys already in use:", shortcut.shortcutKeys);
         shortcut.shortcutKeys = null;
       }
-      sdk.Shortcuts.createShortcut(shortcut);
+      await sdk.Shortcuts.createShortcut(shortcut);
     } catch (e) {
       console.warn("[WME RS] Failed to create shortcut, registering it without keys.", e);
-      try { sdk.Shortcuts.createShortcut({ ...shortcut, shortcutKeys: null }); } catch (e2) { console.error("[WME RS] createShortcut", e2); }
+      try { await sdk.Shortcuts.createShortcut({ ...shortcut, shortcutKeys: null }); } catch (e2) { console.error("[WME RS] createShortcut", e2); }
     }
 
     window.addEventListener("beforeunload", saveShortcut);
@@ -693,9 +707,9 @@
     });
   }
 
-  function saveShortcut() {
+  async function saveShortcut() {
     let current;
-    try { current = sdk.Shortcuts.getAllShortcuts().find(s => s.shortcutId === SHORTCUT_ID); } catch (e) { return; }
+    try { current = (await sdk.Shortcuts.getAllShortcuts()).find(s => s.shortcutId === SHORTCUT_ID); } catch (e) { return; }
     if (!current) return;
     const keys = formatShortcutKeys(current.shortcutKeys);
     const settings = loadSettings();
@@ -832,18 +846,15 @@
     }
     patchUndoForGroups();
 
-    sdk = getWmeSdk({ scriptId: "wme-reverse-segment", scriptName: SCRIPT_NAME });
+    sdk = getWmeSdk({ scriptId: "wme-reverse-segment", scriptName: SCRIPT_NAME, mode: "async" });
 
-    await new Promise(resolve => {
-      if (sdk.State.isReady()) resolve();
-      else sdk.Events.once({ eventName: "wme-ready" }).then(resolve);
-    });
+    if (!await sdk.State.isReady()) await sdk.Events.once({ eventName: "wme-ready" });
 
     sdk.Events.on({
       eventName: "wme-selection-changed",
-      eventHandler: () => {
+      eventHandler: async() => {
         removeButton();
-        const sel = sdk.Editing.getSelection();
+        const sel = await sdk.Editing.getSelection();
         if (sel && sel.objectType === "segment" && sel.ids.length === 1) {
           setTimeout(injectButton, 300);
         }
@@ -857,7 +868,7 @@
       reverseSegment: segmentId => reverseSegment(segmentId, sdk),
     };
 
-    initShortcut();
+    await initShortcut();
     showChangeLog();
   }
 
