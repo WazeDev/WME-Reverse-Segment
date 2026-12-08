@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         WME Reverse Segment
-// @description  Reverses a selected segment's geometry and swaps all direction-dependent attributes (direction, speed limits, lanes, turns, lane guidance, turn guidance, traffic lights, speed cameras, house number stop points).
+// @description  Reverses a selected segment's geometry and swaps all direction-dependent attributes (direction, speed limits, lanes, turns, lane guidance, turn guidance, traffic lights, speed cameras, house number stop points, paths).
 // @namespace    https://github.com/WazeDev/WME-Reverse-Segment
 // @license      MIT
-// @version      1.1.1
+// @version      1.2.0
 // @match        /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
 // @exclude      *://*.waze.com/user/editor*
@@ -39,6 +39,14 @@
     { version: "1.0.2", message: "Improved order of the checks. Segments locked above your level are reported as such." },
     { version: "1.1.0", message: "House numbers keep their navigation stop point on the same spot." },
     { version: "1.1.1", message: "Fixed the Flip A/B button missing from the segment panel after a WME update." },
+    {
+      version: "1.2.0",
+      message: "New layer \"Reverse Segment\" (layers menu, Scripts) marks one-way segments with \"B →\" / \"A →\". "
+        + "Choose which directions to mark in the new \"Reverse\" script tab.<br>"
+        + "Paths (far turns) are now fully supported: paths going through, starting or ending at the segment are kept, "
+        + "including the lane guidance of the segments before it.<br>"
+        + "Internal: switched to the asynchronous mode of the WME SDK.",
+    },
   ];
 
   // ---------------------------------------------------------------------------
@@ -255,6 +263,18 @@
     return hasRankPermission("allowEditingTurnGuidanceRank", getSegmentCountryId(seg));
   }
 
+  // Path turns (far turns) the segment is part of: going through it (in their
+  // segmentPath) as well as starting or ending at it (found via the segment's pathIds).
+  function getSegmentPaths(segmentId) {
+    const seg = W.model.segments.getObjectById(segmentId);
+    if (!seg || !W.model.turnGraph.getPathsGoingThroughSegment) return [];
+    return W.model.turnGraph.getPathsGoingThroughSegment(seg);
+  }
+
+  // Vertex ids look like "420423416f" (A->B) or "420423416r" (B->A)
+  const vertexSegmentId = vertex => parseInt(vertex.getID(), 10);
+  const isFwdVertex = vertex => vertex.getID().endsWith("f");
+
   // All turns from and to the segment
   async function getSegmentTurns(segmentId, sdk) {
     const { Turns } = sdk.DataModel;
@@ -359,6 +379,12 @@
     const houseNumbers = (W.model.segmentHouseNumbers?.getObjectArray() || [])
       .filter(h => h.getAttribute("segID") === +segmentId && h.getAttribute("fractionPoint")?.type === "Point")
       .map(h => ({ id: h.getID(), number: h.getAttribute("number"), fractionPoint: structuredClone(h.getAttribute("fractionPoint")) }));
+
+    // Paths (far turns) the segment is part of: a path turn from a segment over one or
+    // more segments in between (segmentPath) to another segment. Disconnecting the
+    // segment deletes them, so they are created again afterwards like WME's own
+    // SetPathTurn does.
+    const paths = getSegmentPaths(segmentId).map(turn => ({ turn, segmentPath: (turn.getTurnData().getSegmentPath?.() ?? []).map(Number) }));
 
     const { Turns } = sdk.DataModel;
 
@@ -481,6 +507,45 @@
       WazeWrap.Alerts.warning(SCRIPT_NAME, msg);
     };
 
+    // Same as WME's SetPathTurn: the path turn with a new path id, and that id in the
+    // pathIds of every segment of the path. The old id was deleted with the path.
+    // A path starting or ending at the reversed segment now uses its other direction.
+    // Paths that can't be driven any more (one-way) are dropped, like turns.
+    let expectedPaths = paths.length;
+    const restorePaths = async() => {
+      if (!paths.length) return;
+      const SetTurn = getActionClass("SetTurn");
+      const UpdateObject = getActionClass("UpdateObject");
+      const tg = W.model.turnGraph;
+      const flipVertex = v => (vertexSegmentId(v) === +segmentId ? new v.constructor(+segmentId, isFwdVertex(v) ? "rev" : "fwd") : v);
+      let failed = 0;
+      for (const { turn, segmentPath } of paths) {
+        try {
+          const from = flipVertex(turn.getFromVertex());
+          const to = flipVertex(turn.getToVertex());
+          const drivable = async v => isDrivable(vertexSegmentId(v), isFwdVertex(v));
+          if (!await drivable(from) || !await drivable(to)) { expectedPaths--; continue; }
+          const oldId = turn.getTurnData().getPathID();
+          const newId = tg.generateUniquePathID();
+          am.add(new SetTurn(tg, turn.withFromVertex(from).withToVertex(to).withTurnData(turn.getTurnData().withPathID(newId)), {}));
+          const segIds = [vertexSegmentId(turn.getFromVertex()), ...segmentPath, vertexSegmentId(turn.getToVertex())];
+          for (const segId of new Set(segIds)) {
+            const s = W.model.segments.getObjectById(segId);
+            if (!s) throw new Error(`segment ${segId} of the path is not loaded`);
+            const pathIds = (s.getAttribute("pathIds") || []).filter(id => id !== oldId && id !== newId);
+            am.add(new UpdateObject(s, { pathIds: [...pathIds, newId] }));
+          }
+        } catch (e) {
+          console.warn("[WME RS] path", turn.toString?.(), e);
+          failed++;
+        }
+      }
+      if (!failed) return;
+      const msg = `Segment ${segmentId}: could not restore ${failed} path(s) (far turns). Please check the lanes of the segments before it or undo.`;
+      console.warn("[WME RS]", msg);
+      WazeWrap.Alerts.warning(SCRIPT_NAME, msg);
+    };
+
     // Direction flags of a turn after reverse (only the reversed segment flips)
     const newFwd = (segId, fwd) => (segId === +segmentId ? !fwd : fwd);
 
@@ -518,6 +583,7 @@
         if (countEntityGuidance(turnData) < old.entityGuidance) lost.add("traffic light guidance");
         if (countRestrictions(turnData) < old.restrictions) lost.add("turn restrictions");
       }
+      if (getSegmentPaths(segmentId).length < expectedPaths) lost.add("paths (far turns)");
       if (!lost.size) return;
       const msg = `Segment ${segmentId}: could not restore ${[...lost].join(", ")}. Please check the turns or undo.`;
       console.warn("[WME RS]", msg);
@@ -575,6 +641,7 @@
       }
     }
 
+    await restorePaths();
     restoreHazards();
     await restoreHouseNumbers();
     await verifyTurns();
@@ -586,8 +653,8 @@
   let sdk = null;
 
   const INFO_TIP = "Reverses the selected segment's geometry and swaps direction-dependent attributes (direction, speed limits, lanes, "
-    + "turns incl. turn guidance and restrictions, traffic lights, speed cameras, house number stop points). Not supported for segments that are part of a big junction, "
-    + "a path, has closures or you can't fully edit (both also apply to the segments connected to it).";
+    + "turns incl. turn guidance and restrictions, traffic lights, speed cameras, house number stop points, paths). Not supported for segments that are part of a big junction, "
+    + "have closures or you can't fully edit (both also apply to the segments connected to it).";
 
   // The level section used to have the class "segment-level-select". Now it is an
   // unnamed div (with hashed CSS module classes) directly in the segment form, so
@@ -815,6 +882,16 @@
         font-size:12px; line-height:1.4;
         box-shadow:0 2px 8px rgba(0,0,0,.3);
       }
+      #wrs-tab { display:flex; flex-direction:column; gap:8px; padding:8px 0; }
+      #wrs-tab .wrs-title { font-size:14px; font-weight:600; }
+      #wrs-tab .wrs-version { font-size:11px; margin-left:11px; color:#aaa; }
+      #wrs-tab .wrs-field { border:1px solid silver; border-radius:4px; padding:0 8px 8px; margin:0; display:flex; flex-direction:column; gap:6px; }
+      #wrs-tab .wrs-field legend { width:auto; margin:0; padding:0 4px; border:none; font-size:13px; font-weight:600; }
+      #wrs-tab .wrs-cb { display:flex; align-items:center; gap:4px; }
+      #wrs-tab .wrs-cb input { margin:0; cursor:pointer; }
+      #wrs-tab .wrs-cb label { margin:0; font-weight:normal; cursor:pointer; }
+      #wrs-tab .wrs-sample { flex:none; margin-left:auto; }
+      #wrs-tab .wrs-hint { font-size:12px; line-height:1.4; color:var(--content_p2, #6c7680); }
     `;
     document.head.appendChild(style);
   }
@@ -823,6 +900,234 @@
     hideTip();
     const el = document.getElementById("wrs-container");
     if (el) el.remove();
+  }
+
+  // ---------------------------------------------------------------------------
+  // One-way layer
+  // Shows "B →" / "A →" on one-way segments in the visible area, on the spot
+  // where WME draws its small one-way arrow (middle of each geometry part).
+  // The label is an SVG image, so it can be rotated along the segment.
+  // Features are removed by id before redrawing (removeAllFeaturesFromLayer
+  // leaves them in the SDK's internal feature map, see Color Speeds).
+  // ---------------------------------------------------------------------------
+  const ONEWAY_LAYER = "Reverse Segment";
+  const ONEWAY_MIN_ZOOM = 16;
+  const ONEWAY_MIN_PART_PX = 40; // shorter geometry parts get no label
+  const ONEWAY_LABEL = { width: 34, height: 16 };
+  const ONEWAY_COLORS = { A: "#1a73e8", B: "#e8710a" };
+  const EARTH_RADIUS = 6378137;
+  const onewayFeatureIds = new Set();
+  const onewayGraphics = {};
+
+  function getOnewaySettings() {
+    const s = loadSettings();
+    return { markBtoA: s.markBtoA ?? true, markAtoB: s.markAtoB ?? false, visible: s.onewayLayerVisible ?? false };
+  }
+
+  function updateSetting(key, value) {
+    const settings = loadSettings();
+    settings[key] = value;
+    saveSettings(settings);
+  }
+
+  // from = start of travel ("A" or "B"); flipped = label turned by 180° to stay readable
+  function getOnewayGraphic(from, flipped) {
+    const key = `${from}${flipped ? "-" : "+"}`;
+    if (!onewayGraphics[key]) {
+      const { width, height } = ONEWAY_LABEL;
+      const text = flipped ? `← ${from}` : `${from} →`;
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`
+        + `<rect x="0.75" y="0.75" width="${width - 1.5}" height="${height - 1.5}" rx="${(height - 1.5) / 2}"`
+        + ` fill="${ONEWAY_COLORS[from]}" stroke="#fff" stroke-width="1.5"/>`
+        + `<text x="${width / 2}" y="${height / 2 + 4}" text-anchor="middle"`
+        + ` font-family="Arial, sans-serif" font-size="11" font-weight="bold" fill="#fff">${text}</text>`
+        + "</svg>";
+      onewayGraphics[key] = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    }
+    return onewayGraphics[key];
+  }
+
+  // Web Mercator (the map projection), so angles and lengths match the screen
+  const DEG = Math.PI / 180;
+  const toMercator = ([lon, lat]) => [EARTH_RADIUS * (lon * DEG), EARTH_RADIUS * Math.log(Math.tan(Math.PI / 4 + (lat * DEG) / 2))];
+
+  function getOnewayFeatures(seg, from, metersPerPixel, extent) {
+    // Geometry in driving direction
+    const coords = from === "B" ? [...seg.geometry.coordinates].reverse() : seg.geometry.coordinates;
+    const [minLon, minLat, maxLon, maxLat] = extent;
+    const features = [];
+    for (let i = 0; i < coords.length - 1; i++) {
+      const [x1, y1] = toMercator(coords[i]);
+      const [x2, y2] = toMercator(coords[i + 1]);
+      if (Math.hypot(x2 - x1, y2 - y1) / metersPerPixel < ONEWAY_MIN_PART_PX) continue;
+      const mid = [(coords[i][0] + coords[i + 1][0]) / 2, (coords[i][1] + coords[i + 1][1]) / 2];
+      if (mid[0] < minLon || mid[0] > maxLon || mid[1] < minLat || mid[1] > maxLat) continue;
+      // Clockwise degrees on screen (y points down), 0 = east
+      const angle = Math.atan2(-(y2 - y1), x2 - x1) / DEG;
+      const flipped = Math.abs(angle) > 90;
+      features.push({
+        type: "Feature",
+        id: `wrs-oneway-${seg.id}-${i}`,
+        geometry: { type: "Point", coordinates: mid },
+        properties: {
+          styleName: "wrsOneway",
+          graphic: getOnewayGraphic(from, flipped),
+          rotation: flipped ? angle - 180 * Math.sign(angle) : angle,
+        },
+      });
+    }
+    return features;
+  }
+
+  async function clearOnewayLayer() {
+    if (!onewayFeatureIds.size) return;
+    try { await sdk.Map.removeFeaturesFromLayer({ featureIds: [...onewayFeatureIds], layerName: ONEWAY_LAYER }); } catch (e) { console.warn("[WME RS] removeFeaturesFromLayer", e); }
+    onewayFeatureIds.clear();
+  }
+
+  async function drawOnewayLayer() {
+    await clearOnewayLayer();
+    const { markBtoA, markAtoB, visible } = getOnewaySettings();
+    if (!onewayVisible || !visible || (!markBtoA && !markAtoB)) return;
+    const zoom = await sdk.Map.getZoomLevel();
+    if (zoom < ONEWAY_MIN_ZOOM) return;
+    const extent = await sdk.Map.getMapExtent();
+    const metersPerPixel = (2 * Math.PI * EARTH_RADIUS) / 256 / 2 ** zoom;
+
+    const features = [];
+    for (const seg of await sdk.DataModel.Segments.getAll()) {
+      if (!seg.geometry || seg.isTwoWay) continue;
+      if (seg.isBtoA && markBtoA) features.push(...getOnewayFeatures(seg, "B", metersPerPixel, extent));
+      else if (seg.isAtoB && markAtoB) features.push(...getOnewayFeatures(seg, "A", metersPerPixel, extent));
+    }
+    if (!features.length) return;
+
+    try {
+      await sdk.Map.addFeaturesToLayer({ features, layerName: ONEWAY_LAYER });
+      for (const f of features) onewayFeatureIds.add(f.id);
+    } catch (e) {
+      // One broken feature must not hide all others
+      console.warn("[WME RS] addFeaturesToLayer, adding one by one", e);
+      for (const feature of features) {
+        try {
+          await sdk.Map.addFeatureToLayer({ feature, layerName: ONEWAY_LAYER });
+          onewayFeatureIds.add(feature.id);
+        } catch (e2) { console.warn("[WME RS] addFeatureToLayer", feature.id, e2); }
+      }
+    }
+  }
+
+  // Map events come in bursts: redraw once after they settle, never twice at the same time
+  let onewayTimer = null;
+  let onewayRunning = false;
+  let onewayPending = false;
+  // Kept in memory, so map events cost nothing while the layer is off
+  let onewayVisible = false;
+
+  function scheduleOnewayRedraw() {
+    // Layer off and nothing left to remove: no timer, no data model access
+    if (!onewayVisible && !onewayFeatureIds.size) return;
+    clearTimeout(onewayTimer);
+    onewayTimer = setTimeout(redrawOnewayLayer, 150);
+  }
+
+  async function redrawOnewayLayer() {
+    if (onewayRunning) { onewayPending = true; return; }
+    onewayRunning = true;
+    try { await drawOnewayLayer(); } catch (e) { console.warn("[WME RS] one-way layer", e); } finally {
+      onewayRunning = false;
+      if (onewayPending) { onewayPending = false; scheduleOnewayRedraw(); }
+    }
+  }
+
+  async function initOnewayLayer() {
+    await sdk.Map.addLayer({
+      layerName: ONEWAY_LAYER,
+      styleContext: {
+        graphic: context => context?.feature?.properties?.graphic,
+        rotation: context => context?.feature?.properties?.rotation,
+      },
+      styleRules: [{
+        predicate: properties => properties.styleName === "wrsOneway",
+        style: {
+          externalGraphic: "${graphic}",
+          graphicWidth: ONEWAY_LABEL.width,
+          graphicHeight: ONEWAY_LABEL.height,
+          graphicOpacity: 1,
+          rotation: "${rotation}",
+        },
+      }],
+    });
+    try { await sdk.Map.setLayerZIndex({ layerName: ONEWAY_LAYER, zIndex: 2105 }); } catch (e) { console.warn("[WME RS] setLayerZIndex", e); }
+
+    // Layer switch in the layers menu (category Scripts)
+    const { visible } = getOnewaySettings();
+    onewayVisible = visible;
+    await sdk.LayerSwitcher.addLayerCheckbox({ name: ONEWAY_LAYER, isChecked: visible });
+    await sdk.Map.setLayerVisibility({ layerName: ONEWAY_LAYER, visibility: visible });
+    sdk.Events.on({
+      eventName: "wme-layer-checkbox-toggled",
+      eventHandler: async payload => {
+        if (payload.name !== ONEWAY_LAYER) return;
+        onewayVisible = payload.checked;
+        updateSetting("onewayLayerVisible", payload.checked);
+        await sdk.Map.setLayerVisibility({ layerName: ONEWAY_LAYER, visibility: payload.checked });
+        scheduleOnewayRedraw();
+      },
+    });
+
+    const redrawEvents = ["wme-map-move-end", "wme-map-zoom-changed", "wme-map-data-loaded", "wme-after-edit", "wme-after-undo", "wme-after-redo-clear"];
+    for (const eventName of redrawEvents) {
+      try { sdk.Events.on({ eventName, eventHandler: scheduleOnewayRedraw }); } catch (e) { console.warn("[WME RS] event", eventName, e); }
+    }
+    scheduleOnewayRedraw();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Script tab "Reverse"
+  // ---------------------------------------------------------------------------
+  async function initScriptTab() {
+    const { tabLabel, tabPane } = await sdk.Sidebar.registerScriptTab();
+    tabLabel.textContent = "Reverse";
+    tabLabel.title = SCRIPT_NAME;
+    tabPane.innerHTML = `
+      <div id="wrs-tab">
+        <div>
+          <span class="wrs-title">${SCRIPT_NAME}</span>
+          <span class="wrs-version">${SCRIPT_VERSION}</span>
+        </div>
+        <fieldset class="wrs-field">
+          <legend>One-way layer</legend>
+          <div class="wrs-cb">
+            <input type="checkbox" id="wrs-mark-btoa">
+            <label for="wrs-mark-btoa">Mark B→A one-way segments</label>
+            <img class="wrs-sample" src="${getOnewayGraphic("B", false)}" alt="B →">
+          </div>
+          <div class="wrs-cb">
+            <input type="checkbox" id="wrs-mark-atob">
+            <label for="wrs-mark-atob">Mark A→B one-way segments</label>
+            <img class="wrs-sample" src="${getOnewayGraphic("A", false)}" alt="A →">
+          </div>
+          <div class="wrs-hint">
+            Turn the layer on in the layers menu under Scripts ("${ONEWAY_LAYER}").
+            Labels are shown from zoom ${ONEWAY_MIN_ZOOM} in the visible area.
+          </div>
+        </fieldset>
+      </div>
+    `;
+    const settings = getOnewaySettings();
+    for (const [id, key] of [["wrs-mark-btoa", "markBtoA"], ["wrs-mark-atob", "markAtoB"]]) {
+      const cb = tabPane.querySelector(`#${id}`);
+      cb.checked = settings[key];
+      cb.addEventListener("change", () => {
+        updateSetting(key, cb.checked);
+        scheduleOnewayRedraw();
+      });
+    }
+
+    // Same side padding as other script tabs (e.g. URComments-Enhanced)
+    try { await W.userscripts?.waitForElementConnected(tabPane); } catch (e) { /* padding is cosmetic */ }
+    if (tabPane.parentElement) Object.assign(tabPane.parentElement.style, { width: "auto", padding: "0 15px" });
   }
 
   // ---------------------------------------------------------------------------
@@ -869,6 +1174,9 @@
     };
 
     await initShortcut();
+    // Layer and tab are extras: a failure there must not stop the reverse function
+    try { await initOnewayLayer(); } catch (e) { console.error("[WME RS] one-way layer", e); }
+    try { await initScriptTab(); } catch (e) { console.error("[WME RS] script tab", e); }
     showChangeLog();
   }
 

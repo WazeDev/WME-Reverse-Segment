@@ -16,15 +16,16 @@ If the segment can't be reversed, the button is disabled and the reason is shown
 
 ## What Is Kept
 
-| Attribute                       | After reverse                                                         |
-| ------------------------------- | --------------------------------------------------------------------- |
-| Direction (one-way)             | A→B becomes B→A and vice versa                                        |
-| Speed limits                    | Forward and reverse values swapped                                    |
-| Lanes and lane guidance         | Moved to the matching direction                                       |
-| Allowed turns                   | Restored, including turn restrictions                                 |
-| Turn guidance                   | TTS, road shields, exit signs, towards and visual instructions        |
-| Traffic lights / speed cameras  | Same position, flipped direction, including traffic light guidance    |
-| House numbers                   | Navigation stop points stay on the same spot                          |
+| Attribute                      | After reverse                                                             |
+| ------------------------------ | ------------------------------------------------------------------------- |
+| Direction (one-way)            | A→B becomes B→A and vice versa                                            |
+| Speed limits                   | Forward and reverse values swapped                                        |
+| Lanes and lane guidance        | Moved to the matching direction                                           |
+| Allowed turns                  | Restored, including turn restrictions                                     |
+| Turn guidance                  | TTS, road shields, exit signs, towards and visual instructions            |
+| Traffic lights / speed cameras | Same position, flipped direction, including traffic light guidance        |
+| House numbers                  | Navigation stop points stay on the same spot                              |
+| Paths (far turns)              | Paths through, starting or ending at the segment, including lane guidance |
 
 If anything could not be restored, a warning is shown so you can check the turns or undo.
 
@@ -35,6 +36,12 @@ A segment can't be reversed if it
 - is part of a big junction,
 - has closures, or is connected to a segment with closures,
 - or one of the segments connected to it can't be fully edited by you (e.g. lock level).
+
+## One-Way Layer
+
+The layer **Reverse Segment** (layers menu, category **Scripts**) marks one-way segments in the visible area from zoom 16 on. The label sits where WME draws its small one-way arrow and shows the start of travel: **B →** for B→A segments, **A →** for A→B segments. This makes it easy to find segments that may be worth reversing.
+
+In the script tab **Reverse** you choose which directions are marked (default: B→A only). When the layer is turned off, the script does not touch the map data.
 
 ## Keyboard Shortcut
 
