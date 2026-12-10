@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         WME Reverse Segment
-// @description  Reverses a selected segment's geometry and swaps all direction-dependent attributes (direction, speed limits, lanes, turns, lane guidance, turn guidance, traffic lights, speed cameras, house number stop points, paths).
+// @description  Reverses a selected segment's geometry and swaps all direction-dependent attributes (direction, speed limits, lanes, turns, lane guidance, turn guidance, traffic lights, speed cameras, house number stop points, paths, segment restrictions).
 // @namespace    https://github.com/WazeDev/WME-Reverse-Segment
 // @license      MIT
-// @version      1.2.0
+// @version      1.3.0
 // @match        /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
 // @exclude      *://*.waze.com/user/editor*
@@ -43,10 +43,11 @@
       version: "1.2.0",
       message: "New layer \"Reverse Segment\" (layers menu, Scripts) marks one-way segments with \"B →\" / \"A →\". "
         + "Choose which directions to mark in the new \"Reverse\" script tab.<br>"
-        + "Paths (far turns) are now fully supported: paths going through, starting or ending at the segment are kept, "
+        + "Paths (far turns) are now supported: paths going through, starting or ending at the segment are kept, "
         + "including the lane guidance of the segments before it.<br>"
         + "Internal: switched to the asynchronous mode of the WME SDK.",
     },
+    { version: "1.3.0", message: "Now supporting segment restrictions: their direction (A→B / B→A) is flipped along with the segment." },
   ];
 
   // ---------------------------------------------------------------------------
@@ -376,6 +377,12 @@
     // House numbers: WME re-snaps the stop point (fractionPoint) on every geometry
     // change (side is updated by WME itself). Remember the stop points so they can be
     // put back on the same spot afterwards.
+    // Segment restrictions (internal objects with isBidi/isForward/with)
+    const restrictions = [...(W.model.segments.getObjectById(segmentId).getAttribute("restrictions") || [])];
+    if (restrictions.some(r => typeof r?.isBidi !== "function" || typeof r.isForward !== "function" || typeof r.with !== "function")) {
+      throw new Error("unknown format of the segment restrictions");
+    }
+
     const houseNumbers = (W.model.segmentHouseNumbers?.getObjectArray() || [])
       .filter(h => h.getAttribute("segID") === +segmentId && h.getAttribute("fractionPoint")?.type === "Point")
       .map(h => ({ id: h.getID(), number: h.getAttribute("number"), fractionPoint: structuredClone(h.getAttribute("fractionPoint")) }));
@@ -468,6 +475,21 @@
         update.revSpeedLimit = fwdSpeedLimit;
       }
       await sdk.DataModel.Segments.updateSegment(update);
+    }
+
+    // Segment restrictions (permanent and scheduled) apply to A->B, B->A or both
+    // directions. The SDK can't edit them, so the internal list is written back
+    // with each one-way restriction flipped (same as WME Reverse Nodes does).
+    if (restrictions.some(r => !r.isBidi())) {
+      const UpdateObject = getActionClass("UpdateObject");
+      if (!UpdateObject) throw new Error("UpdateObject class not cached, segment restrictions can't be flipped");
+      const flipped = restrictions.map(r => (r.isBidi() ? r : r.with({ direction: r.isForward() ? "REV" : "FWD" })));
+      am.add(new UpdateObject(W.model.segments.getObjectById(segmentId), { restrictions: flipped }));
+      // Never save a segment whose restrictions apply to the wrong direction
+      const now = W.model.segments.getObjectById(segmentId).getAttribute("restrictions") || [];
+      if (now.length !== restrictions.length || now.some((r, i) => !restrictions[i].isBidi() && r.isForward() === restrictions[i].isForward())) {
+        throw new Error("segment restrictions could not be flipped");
+      }
     }
 
     // Reconnect to all original neighbours (turns restored below)
@@ -653,7 +675,7 @@
   let sdk = null;
 
   const INFO_TIP = "Reverses the selected segment's geometry and swaps direction-dependent attributes (direction, speed limits, lanes, "
-    + "turns incl. turn guidance and restrictions, traffic lights, speed cameras, house number stop points, paths). Not supported for segments that are part of a big junction, "
+    + "turns incl. turn guidance and restrictions, traffic lights, speed cameras, house number stop points, paths, segment restrictions). Not supported for segments that are part of a big junction, "
     + "have closures or you can't fully edit (both also apply to the segments connected to it).";
 
   // The level section used to have the class "segment-level-select". Now it is an

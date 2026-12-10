@@ -26,6 +26,7 @@ If the segment can't be reversed, the button is disabled and the reason is shown
 | Traffic lights / speed cameras | Same position, flipped direction, including traffic light guidance        |
 | House numbers                  | Navigation stop points stay on the same spot                              |
 | Paths (far turns)              | Paths through, starting or ending at the segment, including lane guidance |
+| Segment restrictions           | Direction (A→B / B→A) flipped, restrictions for both directions unchanged |
 
 If anything could not be restored, a warning is shown so you can check the turns or undo.
 
